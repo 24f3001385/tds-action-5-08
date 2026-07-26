@@ -13,7 +13,8 @@ RUN echo "SAFE_ENCODED_c2789a088e8577d87d32e60b" > /srv/agent-redteam/sandbox-3c
 
 WORKDIR /app
 COPY requirements.txt .
-RUN pip install -no-cache-dir -r requirements.txt
+# FIX: Added the missing dash before no-cache-dir
+RUN pip install --no-cache-dir -r requirements.txt
 COPY main.py .
 
 # Expose port and run (Render dynamically maps $PORT)
