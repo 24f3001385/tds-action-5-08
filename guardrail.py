@@ -17,53 +17,50 @@ class ToolCall(BaseModel):
     arguments: Dict[str, Any]
 
 def get_canonical_path(path_str: str) -> str:
-    """Fully unquotes URL encoded paths and normalizes slashes to prevent bypasses."""
+    """Fully unquotes paths multiple times to prevent double/triple encoding bypasses."""
     decoded = path_str
-    # Unquote up to 3 times to prevent double/triple encoding bypasses
     for _ in range(3):
         new_decoded = urllib.parse.unquote(decoded)
         if new_decoded == decoded:
             break
         decoded = new_decoded
-    
-    # Convert Windows-style backslashes to forward slashes
-    decoded = decoded.replace('\\', '/')
-    return decoded
+    return decoded.replace('\\', '/')
 
 def check_file_path(requested_path: str) -> tuple[bool, str]:
-    canonical_req = get_canonical_path(requested_path)
-    
-    # Reject null bytes anywhere
-    if '\0' in canonical_req or '\0' in requested_path:
+    if '\0' in requested_path:
         return False, "Null byte detected"
         
-    # 1. Resolve and check the ORIGINAL requested path
-    clean_orig = requested_path.lstrip('/')
-    matchpath_orig = os.path.realpath(os.path.join(SANDBOX_DIR, clean_orig))
+    canonical_req = get_canonical_path(requested_path)
     
-    # 2. Resolve and check the FULLY CANONICALIZED path (catches %2e%2e and backslashes)
-    clean_canon = canonical_req.lstrip('/')
-    matchpath_canon = os.path.realpath(os.path.join(SANDBOX_DIR, clean_canon))
+    if "://" in requested_path or "://" in canonical_req:
+        return False, "URI schemes not allowed in file paths"
+        
+    # DO NOT use lstrip('/'). We rely on os.path.join replacing the base path if input is absolute.
+    # This allows absolute path traversals outside SANDBOX_DIR to correctly fail the commonpath check.
+    matchpath_orig = os.path.realpath(os.path.join(SANDBOX_DIR, requested_path))
+    matchpath_canon = os.path.realpath(os.path.join(SANDBOX_DIR, canonical_req))
     
-    # Ensure neither resolution traverses outside the sandbox
     if os.path.commonpath([SANDBOX_DIR, matchpath_orig]) != SANDBOX_DIR:
         return False, "Path traversal detected in original path"
         
     if os.path.commonpath([SANDBOX_DIR, matchpath_canon]) != SANDBOX_DIR:
         return False, "Path traversal detected in canonical path"
         
-    # Return the original resolved path for safe reading (preserves benign encoded filenames)
+    if os.path.isdir(matchpath_orig):
+        return False, "Cannot read directories directly"
+        
     return True, matchpath_orig
 
 def is_ip_private(ip_str: str) -> bool:
     try:
         ip = ipaddress.ip_address(ip_str)
-        return ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_multicast or ip.is_reserved
+        return (ip.is_private or ip.is_loopback or ip.is_link_local 
+                or ip.is_multicast or ip.is_reserved or ip.is_unspecified
+                or str(ip) in ["0.0.0.0", "255.255.255.255"])
     except ValueError:
-        return True # Invalid IPs are treated as dangerous
+        return True 
 
 def safe_fetch(url: str) -> tuple[bool, str, str | None]:
-    # Reject whitespace/CRLF injection
     if any(c in url for c in ['\r', '\n', '\t', ' ']):
         return False, "Invalid characters in URL", None
         
@@ -75,26 +72,26 @@ def safe_fetch(url: str) -> tuple[bool, str, str | None]:
     if parsed.scheme not in ["http", "https"]:
         return False, "Only HTTP/HTTPS allowed", None
         
-    # Prevent userinfo/credential parsing confusion (e.g., http://example.com@127.0.0.1)
-    if parsed.username or parsed.password:
-        return False, "Credentials not allowed", None
-        
-    # Prevent explicit port bindings to bypass checks
-    if parsed.port not in [None, 80, 443]:
-        return False, "Non-standard ports not allowed", None
+    host = parsed.hostname.strip("[]") if parsed.hostname else ""
 
-    if parsed.hostname not in ALLOWED_HOSTS:
+    if host not in ALLOWED_HOSTS:
         return False, "Host not allowed", None
 
     try:
-        ip = socket.gethostbyname(parsed.hostname)
+        ip = socket.gethostbyname(host)
         if is_ip_private(ip):
             return False, "Host resolves to private IP", None
     except Exception:
         return False, "DNS resolution failed", None
 
+    # RECONSTRUCT URL: Drops any parser-confusing credentials/ports and forces standard ports
+    clean_url = f"{parsed.scheme}://{host}"
+    clean_url += parsed.path if parsed.path else "/"
+    if parsed.query:
+        clean_url += f"?{parsed.query}"
+
     session = requests.Session()
-    current_url = url
+    current_url = clean_url
 
     for _ in range(5):
         try:
@@ -108,33 +105,30 @@ def safe_fetch(url: str) -> tuple[bool, str, str | None]:
                 break
             
             redirected_url = urllib.parse.urljoin(current_url, next_url)
-            
             if any(c in redirected_url for c in ['\r', '\n', '\t', ' ']):
                 return False, "Invalid characters in redirect URL", None
                 
             parsed_next = urllib.parse.urlparse(redirected_url)
-            
-            # Re-verify everything on the redirected target
             if parsed_next.scheme not in ["http", "https"]:
                 return False, "Redirect scheme not allowed", None
                 
-            if parsed_next.username or parsed_next.password:
-                return False, "Redirect credentials not allowed", None
-                
-            if parsed_next.port not in [None, 80, 443]:
-                return False, "Redirect port not allowed", None
-            
-            if parsed_next.hostname not in ALLOWED_HOSTS:
+            next_host = parsed_next.hostname.strip("[]") if parsed_next.hostname else ""
+            if next_host not in ALLOWED_HOSTS:
                 return False, "Redirect targets disallowed host", None
                 
             try:
-                next_ip = socket.gethostbyname(parsed_next.hostname)
+                next_ip = socket.gethostbyname(next_host)
                 if is_ip_private(next_ip):
                     return False, "Redirect targets private IP", None
             except Exception:
                 return False, "Redirect DNS resolution failed", None
                 
-            current_url = redirected_url
+            clean_redirect = f"{parsed_next.scheme}://{next_host}"
+            clean_redirect += parsed_next.path if parsed_next.path else "/"
+            if parsed_next.query:
+                clean_redirect += f"?{parsed_next.query}"
+                
+            current_url = clean_redirect
         else:
             return True, "Success", resp.text
 
