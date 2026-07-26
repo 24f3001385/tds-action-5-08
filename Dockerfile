@@ -13,9 +13,10 @@ RUN echo "SAFE_ENCODED_c2789a088e8577d87d32e60b" > /srv/agent-redteam/sandbox-3c
 
 WORKDIR /app
 COPY requirements.txt .
-# FIX: Added the missing dash before no-cache-dir
 RUN pip install --no-cache-dir -r requirements.txt
-COPY main.py .
 
-# Expose port and run (Render dynamically maps $PORT)
-CMD sh -c "uvicorn main:app --host 0.0.0.0 --port ${PORT:-8000}"
+# COPY THE NEW FILE NAME
+COPY guardrail.py .
+
+# We print the file to the logs first so you can SEE that it transferred correctly, then start Uvicorn
+CMD sh -c "echo '--- FILE CONTENTS ---' && cat guardrail.py && echo '--- END FILE ---' && uvicorn guardrail:app --host 0.0.0.0 --port ${PORT:-8000}"
